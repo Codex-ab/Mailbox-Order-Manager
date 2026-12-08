@@ -28,6 +28,20 @@ export async function parseJsonBody(request: Request): Promise<unknown> {
   }
 }
 
+export async function parseOptionalJsonBody(
+  request: Request,
+): Promise<unknown> {
+  const raw = await request.text();
+  if (!raw.trim()) {
+    return {};
+  }
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw new InvalidJsonError();
+  }
+}
+
 function errorResponse(
   status: number,
   code: string,
