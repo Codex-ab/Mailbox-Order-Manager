@@ -86,6 +86,66 @@ function mapOrderDetail(row: PrismaOrderWithDetails): OrderDetailRecord {
   };
 }
 
+const TX_OPTIONS = {
+  maxWait: 10_000,
+  timeout: 15_000,
+} as const;
+
+const ORDER_IDEMPOTENCY_INDEX = 'Order_customerId_idempotencyKey_key';
+
+function matchesIdempotencyTarget(candidate: unknown): boolean {
+  if (typeof candidate === 'string') {
+    return candidate === ORDER_IDEMPOTENCY_INDEX;
+  }
+  if (Array.isArray(candidate)) {
+    return (
+      candidate.includes('customerId') && candidate.includes('idempotencyKey')
+    );
+  }
+  return false;
+}
+
+export function isOrderIdempotencyConflict(error: unknown): boolean {
+  if (
+    !(error instanceof Prisma.PrismaClientKnownRequestError) ||
+    error.code !== 'P2002'
+  ) {
+    return false;
+  }
+
+  const meta = error.meta as
+    | {
+        target?: unknown;
+        driverAdapterError?: {
+          cause?: {
+            constraint?: {
+              index?: unknown;
+              fields?: unknown;
+            };
+          };
+        };
+      }
+    | undefined;
+
+  if (!meta) {
+    return false;
+  }
+
+  if (matchesIdempotencyTarget(meta.target)) {
+    return true;
+  }
+
+  const constraint = meta.driverAdapterError?.cause?.constraint;
+  if (constraint) {
+    return (
+      matchesIdempotencyTarget(constraint.index) ||
+      matchesIdempotencyTarget(constraint.fields)
+    );
+  }
+
+  return false;
+}
+
 export class PrismaOrderRepository implements OrderRepository {
   constructor(private readonly prisma: PrismaClient) {}
 
@@ -115,9 +175,11 @@ export class PrismaOrderRepository implements OrderRepository {
           }),
         );
 
-        await tx.mailbox.createMany({ data: mailboxRows });
+        const mailboxes = await tx.mailbox.createManyAndReturn({
+          data: mailboxRows,
+        });
 
-        await tx.auditLog.create({
+        const auditLog = await tx.auditLog.create({
           data: {
             orderId: order.id,
             fromStatus: null,
@@ -133,20 +195,18 @@ export class PrismaOrderRepository implements OrderRepository {
           },
         });
 
-        return tx.order.findUniqueOrThrow({
-          where: { id: order.id },
-          include: ORDER_DETAIL_INCLUDE,
+        return mapOrderDetail({
+          ...order,
+          mailboxes: [...mailboxes].sort((a, b) => a.index - b.index),
+          auditLogs: [auditLog],
         });
-      });
+      }, TX_OPTIONS);
 
-      return { kind: 'created', order: mapOrderDetail(created) };
+      return { kind: 'created', order: created };
     } catch (error) {
       // Catch P2002 outside the transaction so PostgreSQL's aborted transaction state
       // does not interfere with subsequent idempotent lookup.
-      if (
-        error instanceof Prisma.PrismaClientKnownRequestError &&
-        error.code === 'P2002'
-      ) {
+      if (isOrderIdempotencyConflict(error)) {
         return { kind: 'duplicate_key' };
       }
       throw error;
@@ -258,7 +318,7 @@ export class PrismaOrderRepository implements OrderRepository {
         where: { id: input.orderId },
         include: ORDER_DETAIL_INCLUDE,
       });
-    });
+    }, TX_OPTIONS);
 
     return mapOrderDetail(updated);
   }

@@ -13,7 +13,7 @@ import {
   IdempotencyKeyReusedError,
   OrderNotFoundError,
 } from '@/domain/order/order.errors';
-import type { PrismaClient } from '@/generated/prisma/client';
+import { Prisma, type PrismaClient } from '@/generated/prisma/client';
 import { PrismaOrderRepository } from '@/infrastructure/repositories/prisma-order.repository';
 import { createOrderSchema } from '@/lib/validation/order.schemas';
 import {
@@ -246,5 +246,124 @@ describe.skipIf(!dbAvailable)('Order creation & idempotency (integration)', () =
     });
     expect(listForC2.total).toBe(0);
     expect(listForC2.items).toHaveLength(0);
+  });
+
+  it('rolls back cleanly on mid-transaction failure and allows retrying with the same idempotency key', async () => {
+    const customer = await seedCustomer('c1@example.com');
+
+    await prisma.$executeRaw(
+      Prisma.raw(`
+        CREATE OR REPLACE FUNCTION "${schema}".fail_audit_insert_once()
+        RETURNS TRIGGER AS $$
+        BEGIN
+          RAISE EXCEPTION 'Simulated mid-transaction audit insert failure';
+        END;
+        $$ LANGUAGE plpgsql;
+      `),
+    );
+    await prisma.$executeRaw(
+      Prisma.raw(`
+        CREATE TRIGGER test_fail_audit_insert
+          BEFORE INSERT ON "${schema}"."AuditLog"
+          FOR EACH ROW
+          EXECUTE FUNCTION "${schema}".fail_audit_insert_once();
+      `),
+    );
+
+    try {
+      await expect(
+        createOrderService.execute({
+          customerId: customer.id,
+          domain: 'rollback.example.com',
+          provider: 'GOOGLE',
+          mailboxCount: 3,
+          idempotencyKey: 'key-mid-tx-rollback-01',
+        }),
+      ).rejects.toThrow(/Simulated mid-transaction audit insert failure/);
+
+      expect(await prisma.order.count()).toBe(0);
+      expect(await prisma.mailbox.count()).toBe(0);
+      expect(await prisma.auditLog.count()).toBe(0);
+    } finally {
+      await prisma.$executeRaw(
+        Prisma.raw(
+          `DROP TRIGGER IF EXISTS test_fail_audit_insert ON "${schema}"."AuditLog"`,
+        ),
+      );
+      await prisma.$executeRaw(
+        Prisma.raw(
+          `DROP FUNCTION IF EXISTS "${schema}".fail_audit_insert_once()`,
+        ),
+      );
+    }
+
+    const retried = await createOrderService.execute({
+      customerId: customer.id,
+      domain: 'rollback.example.com',
+      provider: 'GOOGLE',
+      mailboxCount: 3,
+      idempotencyKey: 'key-mid-tx-rollback-01',
+    });
+
+    expect(retried.created).toBe(true);
+    expect(await prisma.order.count()).toBe(1);
+    expect(await prisma.mailbox.count()).toBe(3);
+    expect(await prisma.auditLog.count()).toBe(1);
+  });
+
+  it('replays the original order after timeout even when order status has progressed to ACTIVE', async () => {
+    const customer = await seedCustomer('c1@example.com');
+
+    const initial = await createOrderService.execute({
+      customerId: customer.id,
+      domain: 'progressed.example.com',
+      provider: 'MICROSOFT',
+      mailboxCount: 2,
+      idempotencyKey: 'key-timeout-replay-01',
+    });
+
+    await prisma.order.update({
+      where: { id: initial.order.id },
+      data: { status: 'ACTIVE' },
+    });
+
+    const replayed = await createOrderService.execute({
+      customerId: customer.id,
+      domain: 'progressed.example.com',
+      provider: 'MICROSOFT',
+      mailboxCount: 2,
+      idempotencyKey: 'key-timeout-replay-01',
+    });
+
+    expect(replayed.created).toBe(false);
+    expect(replayed.order.id).toBe(initial.order.id);
+    expect(replayed.order.status).toBe('ACTIVE');
+    expect(await prisma.order.count()).toBe(1);
+  });
+
+  it('deduplicates whitespace-padded idempotency keys at the service boundary', async () => {
+    const customer = await seedCustomer('c1@example.com');
+
+    const first = await createOrderService.execute({
+      customerId: customer.id,
+      domain: 'whitespace.example.com',
+      provider: 'GOOGLE',
+      mailboxCount: 1,
+      idempotencyKey: '  padded-key-0001  ',
+    });
+
+    const second = await createOrderService.execute({
+      customerId: customer.id,
+      domain: 'whitespace.example.com',
+      provider: 'GOOGLE',
+      mailboxCount: 1,
+      idempotencyKey: 'padded-key-0001',
+    });
+
+    expect(first.created).toBe(true);
+    expect(second.created).toBe(false);
+    expect(second.order.id).toBe(first.order.id);
+    expect(second.order.idempotencyKey).toBe('padded-key-0001');
+    expect(await prisma.order.count()).toBe(1);
   });
 });

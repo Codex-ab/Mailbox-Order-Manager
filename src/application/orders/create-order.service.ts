@@ -6,6 +6,7 @@ import {
 import {
   assertValidMailboxCount,
   normalizeDomain,
+  normalizeIdempotencyKey,
 } from '@/domain/order/order.rules';
 import type {
   OrderDetailRecord,
@@ -30,6 +31,7 @@ export class CreateOrderService {
 
   async execute(input: CreateOrderInput): Promise<CreateOrderResult> {
     const domain = normalizeDomain(input.domain);
+    const idempotencyKey = normalizeIdempotencyKey(input.idempotencyKey);
     assertValidMailboxCount(input.mailboxCount);
 
     const createResult = await this.orderRepository.createWithMailboxes({
@@ -37,7 +39,7 @@ export class CreateOrderService {
       domain,
       provider: input.provider,
       mailboxCount: input.mailboxCount,
-      idempotencyKey: input.idempotencyKey,
+      idempotencyKey,
     });
 
     if (createResult.kind === 'created') {
@@ -46,7 +48,7 @@ export class CreateOrderService {
 
     const existing = await this.orderRepository.findByCustomerAndKey(
       input.customerId,
-      input.idempotencyKey,
+      idempotencyKey,
     );
 
     if (!existing) {
